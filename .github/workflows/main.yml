@@ -70,16 +70,10 @@ jobs:
               const name=`${first.join(" - ")}_${new Date().toLocaleDateString("en-CA")}`.replace(/[\\/:*?"<>|#%]/g," ").slice(0,60);
               const path=`VocabVideos/${name}_${Date.now()%100000}.mp4`;
               const b64=u=>new Promise(r=>{const fr=new FileReader();fr.onload=()=>r(fr.result.split(",")[1]||"");fr.readAsDataURL(new Blob([u]))});
-              const write=async directory=>{const step=786432;
-                for(let i=0;i<bytes.length;i+=step){const data=await b64(bytes.subarray(i,i+step));
-                  if(i)await FS.appendFile({path,directory,data});else await FS.writeFile({path,directory,data,recursive:true})}
-                return (await FS.getUri({path,directory})).uri};
-              let where="Documents",uri;
-              try{uri=await write("DOCUMENTS")}catch(e){where="app folder (use Share to keep it)";uri=await write("EXTERNAL")}
-              let btn=q("shareLast");
-              if(!btn){btn=document.createElement("button");btn.id="shareLast";btn.className="wide go";btn.textContent="📤 Share last video";q("exp").after(btn)}
-              btn.onclick=()=>Capacitor.Plugins.Share.share({files:[uri]}).catch(()=>{});
-              ok=true;say(`Saved to ${where}: ${path}`);
+              const directory="EXTERNAL",step=786432;
+              for(let i=0;i<bytes.length;i+=step){const data=await b64(bytes.subarray(i,i+step));
+                if(i)await FS.appendFile({path,directory,data});else await FS.writeFile({path,directory,data,recursive:true})}
+              ok=true;say("Saved. Open the Videos tab to download it.");dispatchEvent(new Event("videoslist"));
             }catch(e){say(job.cancel?"Export cancelled.":"❗ Export failed: "+e.message)}
             for(const e of [ve,ae])if(e&&e.state!="closed")e.close();
             lock?.release?.();cv.width=720;cv.height=1280;rec=null;pos=0;draw();
@@ -89,6 +83,40 @@ jobs:
           # Edge voice needs Python, so the phone app falls back to Gemini
           page = page.replace('[data-e="edge"]\').click()', '[data-e="gemini"]\').click()')
           page = page.replace('</head>', '<script src="mp4-muxer.js"></script></head>', 1)
+          page = page.replace('</body></html>', r'''
+          <style>nav{grid-template-columns:repeat(8,1fr)}nav button{font-size:.7rem}</style>
+          <script>
+          (()=>{
+          const nav=document.querySelector("nav"),panel=document.getElementById("panel"),say=t=>document.getElementById("status").textContent=t;
+          const sec=document.createElement("section");sec.dataset.tab="Videos";sec.hidden=true;
+          sec.innerHTML=`<div class="two"><button id="vAll">☑ Select all</button><button id="vRef">🔄 Refresh</button></div><button class="wide go" id="vDown">⬇ Download selected</button><div class="two"><button id="vShare">📤 Share selected</button><button id="vDel">🗑 Delete selected</button></div><div id="vList"></div>`;
+          panel.append(sec);
+          const tb=document.createElement("button");tb.dataset.go="Videos";tb.innerHTML="<b>🎞</b>Videos";nav.append(tb);
+          const $=id=>sec.querySelector("#"+id),directory="EXTERNAL",folder="VocabVideos";
+          let files=[];
+          async function list(){
+            const keep=new Set(picked().map(f=>f.name));
+            try{files=(await Capacitor.Plugins.Filesystem.readdir({path:folder,directory})).files.filter(f=>f.name.endsWith(".mp4")).sort((a,b)=>b.mtime-a.mtime)}catch(e){files=[]}
+            $("vList").textContent=files.length?"":"No videos yet. Export one first.";
+            files.forEach((f,i)=>{const row=document.createElement("label");row.style.cssText="display:flex;gap:10px;align-items:center;margin:10px 0";
+              const c=document.createElement("input");c.type="checkbox";c.dataset.i=i;c.checked=keep.has(f.name);c.style.cssText="width:24px;height:24px;flex:none";
+              const t=document.createElement("span");t.textContent=`${f.name} (${(f.size/1048576).toFixed(1)} MB)`;t.style.wordBreak="break-word";row.append(c,t);$("vList").append(row)});
+          }
+          function picked(){return [...sec.querySelectorAll("[data-i]:checked")].map(c=>files[c.dataset.i])}
+          function need(){const p=picked();if(!p.length)say("❗ Tick a video first.");return p}
+          tb.addEventListener("click",list);addEventListener("videoslist",list);
+          $("vRef").onclick=list;
+          $("vAll").onclick=()=>{const c=[...sec.querySelectorAll("[data-i]")],on=!c.every(x=>x.checked);c.forEach(x=>x.checked=on)};
+          $("vDown").onclick=async()=>{const p=need();if(!p.length)return;const FS=Capacitor.Plugins.Filesystem,to="Download/VocabVideos";let n=0,err="";
+            await FS.mkdir({path:to,directory:"EXTERNAL_STORAGE",recursive:true}).catch(()=>{});
+            for(const f of p){try{await FS.copy({from:`${folder}/${f.name}`,directory,to:`${to}/${f.name}`,toDirectory:"EXTERNAL_STORAGE"});say(`Downloading ${++n} / ${p.length}`)}catch(e){err=e.message}}
+            say(err?`❗ Downloaded ${n} of ${p.length}: ${err}. Try Share selected.`:`Downloaded ${n} video(s) to ${to}`)};
+          $("vShare").onclick=()=>{const p=need();if(p.length)Capacitor.Plugins.Share.share({files:p.map(f=>f.uri)}).catch(e=>say(e.message))};
+          $("vDel").onclick=async()=>{const p=need();if(!p.length||!confirm(`Delete ${p.length} video(s) from the app?`))return;
+            for(const f of p)await Capacitor.Plugins.Filesystem.deleteFile({path:`${folder}/${f.name}`,directory}).catch(()=>{});list()};
+          })();
+          </script>
+          </body></html>''', 1)
           assert '<head>' in page
           open('app/www/index.html', 'w', encoding='utf-8').write(page.replace('<head>', '<head>' + shim, 1))
           PY
@@ -97,10 +125,13 @@ jobs:
         working-directory: app
         run: |
           npm init -y
-          npm install @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0 @capacitor/filesystem@6.0.0 @capacitor/share@6.0.0 mp4-muxer@5.1.5
+          npm install @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0 @capacitor/filesystem@6 @capacitor/share@6 mp4-muxer@5.1.5
           cp node_modules/mp4-muxer/build/mp4-muxer.js www/
           npx cap init "Vocab Video Maker" com.example.vocabvideo --web-dir=www
           npx cap add android
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<application android:requestLegacyExternalStorage="true"|' $M
+          sed -i 's|</manifest>|<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/></manifest>|' $M
 
       - name: Set app icon
         run: |
