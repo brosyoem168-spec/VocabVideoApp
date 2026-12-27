@@ -32,6 +32,63 @@ jobs:
             return new Response(localStorage.getItem('appData') || '{"scripts":[],"fontDir":"","saveDir":""}');
           };
           </script>"""
+          a = page.index('q("exp").onclick=async()=>{')
+          b = page.index('q("share").onclick=')
+          page = page[:a] + r'''
+          q("exp").onclick=async()=>{
+            if(rec)return;if(!timeline)return say("Open Voice and press Generate audios first.");
+            halt();const job=rec={cancel:false,stop(){this.cancel=true}},tl=timeline,fps=30,first=words[0];
+            const W=+(q("res")?.value||720),H=W*16/9,k=W/720;
+            say("Exporting… preparing");let ok=false,ve,ae,lock,fail=null;
+            const check=()=>{if(job.cancel)throw new Error("cancelled");if(fail)throw fail};
+            const wait=async e=>{while(e.encodeQueueSize>5){check();await new Promise(r=>setTimeout(r,5))}};
+            try{
+              if(!window.VideoEncoder||!window.AudioEncoder)throw new Error("Update Android System WebView in the Play Store.");
+              lock=await navigator.wakeLock?.request("screen").catch(()=>null);
+              const rate=48000,off=new OfflineAudioContext(1,Math.ceil(tl.total*rate),rate);
+              for(const it of tl.items){const s=off.createBufferSource(),gn=off.createGain();s.buffer=it.buf;gn.gain.value=it.vol??1;s.connect(gn).connect(off.destination);s.start(it.from)}
+              const mix=(await off.startRendering()).getChannelData(0);
+              const acfg={codec:"mp4a.40.2",sampleRate:rate,numberOfChannels:1,bitrate:128000};let kind="aac";
+              if(!(await AudioEncoder.isConfigSupported(acfg)).supported){acfg.codec="opus";kind="opus"}
+              const vcfg={codec:W>720?"avc1.420028":"avc1.42001f",width:W,height:H,bitrate:W>720?8e6:4e6,framerate:fps};
+              if(!(await VideoEncoder.isConfigSupported(vcfg)).supported)throw new Error("This phone cannot encode "+W+"p. Choose 720 in Setup.");
+              const mux=new Mp4Muxer.Muxer({target:new Mp4Muxer.ArrayBufferTarget(),video:{codec:"avc",width:W,height:H},audio:{codec:kind,sampleRate:rate,numberOfChannels:1},fastStart:"in-memory"});
+              ve=new VideoEncoder({output:(c,m)=>mux.addVideoChunk(c,m),error:e=>fail=e});ve.configure(vcfg);
+              ae=new AudioEncoder({output:(c,m)=>mux.addAudioChunk(c,m),error:e=>fail=e});ae.configure(acfg);
+              for(let i=0;i<mix.length;i+=4800){const d=mix.slice(i,i+4800),a=new AudioData({format:"f32-planar",sampleRate:rate,numberOfFrames:d.length,numberOfChannels:1,timestamp:Math.round(i/rate*1e6),data:d});ae.encode(a);a.close()}
+              await document.fonts.load(`700 32px '${S.font}'`,"abc កខគ").catch(()=>{});
+              cv.width=W;cv.height=H;g.setTransform(k,0,0,k,0,0);
+              const count=Math.ceil(tl.total*fps);
+              for(let i=0;i<count;i++){
+                check();pos=i/fps;draw();
+                const f=new VideoFrame(cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});ve.encode(f,{keyFrame:i%60==0});f.close();
+                await wait(ve);if(i%15==0){say(`Exporting… ${Math.round(i/count*100)}%`);await new Promise(r=>setTimeout(r))}
+              }
+              await ve.flush();await ae.flush();check();mux.finalize();
+              say("Exporting… saving");
+              const bytes=new Uint8Array(mux.target.buffer),FS=Capacitor.Plugins.Filesystem;
+              const name=`${first.join(" - ")}_${new Date().toLocaleDateString("en-CA")}`.replace(/[\\/:*?"<>|#%]/g," ").slice(0,60);
+              const path=`VocabVideos/${name}_${Date.now()%100000}.mp4`;
+              const b64=u=>new Promise(r=>{const fr=new FileReader();fr.onload=()=>r(fr.result.split(",")[1]||"");fr.readAsDataURL(new Blob([u]))});
+              const write=async directory=>{const step=786432;
+                for(let i=0;i<bytes.length;i+=step){const data=await b64(bytes.subarray(i,i+step));
+                  if(i)await FS.appendFile({path,directory,data});else await FS.writeFile({path,directory,data,recursive:true})}
+                return (await FS.getUri({path,directory})).uri};
+              let where="Documents",uri;
+              try{uri=await write("DOCUMENTS")}catch(e){where="app folder (use Share to keep it)";uri=await write("EXTERNAL")}
+              let btn=q("shareLast");
+              if(!btn){btn=document.createElement("button");btn.id="shareLast";btn.className="wide go";btn.textContent="📤 Share last video";q("exp").after(btn)}
+              btn.onclick=()=>Capacitor.Plugins.Share.share({files:[uri]}).catch(()=>{});
+              ok=true;say(`Saved to ${where}: ${path}`);
+            }catch(e){say(job.cancel?"Export cancelled.":"❗ Export failed: "+e.message)}
+            for(const e of [ve,ae])if(e&&e.state!="closed")e.close();
+            lock?.release?.();cv.width=720;cv.height=1280;rec=null;pos=0;draw();
+            dispatchEvent(new CustomEvent("videodone",{detail:ok}));
+          };
+          ''' + page[b:]
+          # Edge voice needs Python, so the phone app falls back to Gemini
+          page = page.replace('[data-e="edge"]\').click()', '[data-e="gemini"]\').click()')
+          page = page.replace('</head>', '<script src="mp4-muxer.js"></script></head>', 1)
           assert '<head>' in page
           open('app/www/index.html', 'w', encoding='utf-8').write(page.replace('<head>', '<head>' + shim, 1))
           PY
@@ -40,7 +97,8 @@ jobs:
         working-directory: app
         run: |
           npm init -y
-          npm install @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0
+          npm install @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0 @capacitor/filesystem@6.0.0 @capacitor/share@6.0.0 mp4-muxer@5.1.5
+          cp node_modules/mp4-muxer/build/mp4-muxer.js www/
           npx cap init "Vocab Video Maker" com.example.vocabvideo --web-dir=www
           npx cap add android
 
